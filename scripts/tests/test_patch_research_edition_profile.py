@@ -345,9 +345,39 @@ def test_windows_installer_is_a_separate_product(tmp_path: Path, target: str):
     # Shortcut / uninstall identity must still *derive* from MyAppName. If
     # upstream ever hardcodes the name here, the research build would install a
     # shortcut and uninstall entry indistinguishable from a standard install.
-    for line in ("{autoprograms}", "{autodesktop}", "{userstartup}"):
+    shortcuts = ["{autoprograms}", "{autodesktop}"]
+    if target == "qt":
+        shortcuts.append("{userstartup}")  # the Tauri app owns its own login item
+    for line in shortcuts:
         assert f'Name: "{line}\\{{#MyAppName}}"' in text
     assert "UninstallDisplayName={#MyAppName}\n" in text
+
+
+@pytest.mark.parametrize("edition", ["standard", "research"])
+def test_tauri_start_menu_shortcut_registers_the_toast_identity(
+    tmp_path: Path, edition: str
+):
+    """Windows drops toasts whose AppUserModelID no Start Menu shortcut carries.
+
+    tauri-plugin-notification sends them under the Tauri ``identifier``, so the
+    shortcut has to register that same string in both editions.
+    """
+    patches = patcher.TARGETS["tauri"]
+    identifier_patch = next(
+        p for p in patches if p.path.endswith("tauri.conf.json") and '"identifier"' in p.old
+    )
+    if edition == "standard":
+        iss = (_repo_root() / WINDOWS_REAL_FILES["tauri"]).read_text(encoding="utf-8")
+        conf = identifier_patch.old
+    else:
+        iss = _patch_real_file(tmp_path, WINDOWS_REAL_FILES["tauri"], patches)
+        conf = identifier_patch.new
+    identifier = re.search(r'"identifier": "([^"]+)"', conf).group(1)
+
+    shortcut = next(
+        line for line in iss.splitlines() if line.startswith('Name: "{autoprograms}')
+    )
+    assert f'AppUserModelID: "{identifier}"' in shortcut
 
 
 def test_windows_research_upgrade_removes_only_the_obsolete_server(tmp_path: Path):
@@ -361,6 +391,42 @@ def test_windows_research_upgrade_removes_only_the_obsolete_server(tmp_path: Pat
     # Delete the obsolete program directory only, not the install root or
     # participant databases/configuration under their user-data directories.
     assert entries == ['Type: filesandordirs; Name: "{app}\\aw-server"']
+
+
+@pytest.mark.parametrize("research", [False, True])
+def test_tauri_uninstall_cleans_only_its_edition_login_values(tmp_path: Path, research: bool):
+    text = _patch_real_file(
+        tmp_path,
+        WINDOWS_REAL_FILES["tauri"],
+        patcher.WINDOWS_PATCHES_TAURI if research else [],
+    )
+    # Resolve the Inno macros used by the uninstall code, like the preprocessor.
+    defines = dict(re.findall(r'^#define (\w+) "([^"\n]+)"$', text, re.MULTILINE))
+    code = re.sub(r"\{#(\w+)\}", lambda m: defines[m[1]], text.split("[Code]\n", 1)[1])
+    expected = "aw-tauri-research-edition" if research else "aw-tauri"
+    assert f"AutostartName = '{expected}';" in code
+    assert "RunKey = 'Software\\Microsoft\\Windows\\CurrentVersion\\Run';" in code
+    assert (
+        "StartupApprovedKey = "
+        "'Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run';"
+    ) in code
+    # Deletion is gated on the Run command pointing at this installation (either
+    # installed copy of the exe), so a portable copy registered under the same name
+    # keeps its login item. Both deletes sit inside that one guarded block and
+    # nowhere else.
+    for path in ("{app}\\aw-tauri.exe", "{app}\\aw-tauri\\aw-tauri.exe"):
+        assert f"Pos(Lowercase(ExpandConstant('{path}')), Command) > 0" in code
+    assert (
+        "  if RegQueryStringValue(HKCU, RunKey, AutostartName, Command) and\n"
+        "     PointsAtThisInstall(Command) then\n"
+        "  begin\n"
+        "    RegDeleteValue(HKCU, RunKey, AutostartName);\n"
+        "    RegDeleteValue(HKCU, StartupApprovedKey, AutostartName);\n"
+        "  end;\n"
+    ) in code
+    assert code.count("RegDeleteValue(") == 2
+    # No unconditional uninsdeletevalue entry may remain.
+    assert "uninsdeletevalue" not in text
 
 
 def test_windows_research_installers_do_not_collide_with_each_other(tmp_path: Path):
@@ -394,6 +460,20 @@ def test_windows_research_installers_do_not_collide_with_each_other(tmp_path: Pa
     assert "DefaultDirName={autopf}\\{#MyAppName}\n" in qt
     assert f"DefaultDirName={{autopf}}\\{patcher.BUNDLE_DIR_STEM}-Tauri\n" in tauri
     assert "DefaultDirName={autopf}\\ActivityWatch-Tauri\n" not in tauri
+
+
+def test_tauri_installer_leaves_autostart_to_the_app(tmp_path: Path):
+    """aw-tauri registers its own login item; a shortcut would outlive its toggle."""
+    text = _patch_real_file(tmp_path, WINDOWS_REAL_FILES["tauri"], patcher.WINDOWS_PATCHES_TAURI)
+    entries = [
+        line
+        for line in text.splitlines()
+        if "{userstartup}" in line or "{commonstartup}" in line or "{autostartup}" in line
+    ]
+    # Only the cleanup of the shortcut older installers created.
+    assert entries == ['Type: files; Name: "{userstartup}\\{#MyAppName}.lnk"']
+    assert entries[0] in text.split("\n[InstallDelete]\n", 1)[1].split("\n[", 1)[0]
+    assert "StartMenuEntry" not in text
 
 
 @pytest.fixture(
