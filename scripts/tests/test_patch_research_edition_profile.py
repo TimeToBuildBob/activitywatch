@@ -903,3 +903,57 @@ def test_profile_none_branch_in_neither_form_fails_closed(tmp_path: Path):
     )
     with pytest.raises(patcher.PatchError, match="resolve_profile"):
         patcher.apply_patches(tmp_path, _aw_server_patches(), check=True)
+
+
+# aw-tauri since aw-tauri#412: the default port is a function.
+_PORT_VIA_FUNCTION = """\
+fn default_port() -> u16 {
+    5600
+}
+
+impl Default for UserConfig {
+    fn default() -> Self {
+        UserConfig {
+            port: default_port(),
+"""
+
+
+def _tauri_port_patch() -> "patcher.Patch":
+    (patch,) = [
+        p for p in patcher.TARGETS["tauri"] if p.why == "aw-tauri UserConfig::default port"
+    ]
+    return patch
+
+
+def test_tauri_port_behind_a_function_is_patched(tmp_path: Path):
+    patch = _tauri_port_patch()
+    dest = tmp_path / patch.path
+    dest.parent.mkdir(parents=True)
+    dest.write_text(_PORT_VIA_FUNCTION, encoding="utf-8")
+
+    patcher.apply_patches(tmp_path, [patch], check=True)
+    assert dest.read_text(encoding="utf-8") == _PORT_VIA_FUNCTION
+
+    patcher.apply_patches(tmp_path, [patch])
+    assert dest.read_text(encoding="utf-8") == _PORT_VIA_FUNCTION.replace(
+        "5600", str(patcher.RESEARCH_PORT)
+    )
+
+    with pytest.raises(patcher.PatchError, match="already applied"):
+        patcher.apply_patches(tmp_path, [patch])
+
+
+@pytest.mark.parametrize(
+    "source",
+    [_PORT_VIA_FUNCTION.replace("5600", "DEFAULT_PORT"), _PORT_VIA_FUNCTION * 2],
+    ids=["neither-form", "two-copies"],
+)
+def test_tauri_port_in_an_unknown_form_fails_closed(tmp_path: Path, source: str):
+    patch = _tauri_port_patch()
+    dest = tmp_path / patch.path
+    dest.parent.mkdir(parents=True)
+    dest.write_text(source, encoding="utf-8")
+
+    with pytest.raises(patcher.PatchError, match="UserConfig::default port"):
+        patcher.apply_patches(tmp_path, [patch])
+    assert dest.read_text(encoding="utf-8") == source

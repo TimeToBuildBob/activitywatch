@@ -131,6 +131,10 @@ class Patch:
     #: this appears exactly once, the patch is skipped instead of failing, so the
     #: patcher holds on both sides of an upstream change. Any other drift fails.
     upstream_form: str = ""
+    #: The same site after an upstream change, and its replacement. Tried only when
+    #: ``old`` is gone, and ``newer_old`` must then appear exactly once.
+    newer_old: str = ""
+    newer_new: str = ""
 
 
 # --- profile fallbacks ------------------------------------------------------
@@ -360,6 +364,10 @@ PORT_PATCHES_TAURI: List[Patch] = [
         "        UserConfig {\n            port: 5600,\n",
         f"        UserConfig {{\n            port: {RESEARCH_PORT},\n",
         "aw-tauri UserConfig::default port",
+        # Since aw-tauri#412 the default is a function, which also fills in a
+        # config file without a `port` line.
+        newer_old="fn default_port() -> u16 {\n    5600\n}\n",
+        newer_new=f"fn default_port() -> u16 {{\n    {RESEARCH_PORT}\n}}\n",
     ),
     Patch(
         "aw-client/aw_client/config.py",
@@ -789,7 +797,7 @@ def apply_patches(
             ) from None
 
         for patch in file_patches:
-            if patch.new in text:
+            if patch.new in text or (patch.newer_new and patch.newer_new in text):
                 # Declaration inserts keep `old` as a prefix of `new`, so a
                 # second run would silently double-insert without this check.
                 raise PatchError(
@@ -803,6 +811,14 @@ def apply_patches(
                 and text.count(patch.upstream_form) == 1
             ):
                 applied.append(f"{rel_path}: {patch.why} (already upstream)")
+                continue
+            if (
+                occurrences == 0
+                and patch.newer_old
+                and text.count(patch.newer_old) == 1
+            ):
+                text = text.replace(patch.newer_old, patch.newer_new)
+                applied.append(f"{rel_path}: {patch.why}")
                 continue
             if occurrences not in patch.counts:
                 expected = (
